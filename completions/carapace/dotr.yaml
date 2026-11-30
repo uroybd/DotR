@@ -108,6 +108,7 @@ commands:
     flags:
       --staged: Look in what is staged for commit instead of every file
       -p, --profile=: Look for the secrets of this profile's prompts
+      --fix: Put {{ NAME }} in place of each value where the file renders the same
     completion:
       flag:
         profile: ["$(dotr profiles list --plain)"]

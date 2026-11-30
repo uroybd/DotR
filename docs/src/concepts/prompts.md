@@ -172,6 +172,22 @@ repos:
 (a locked Bitwarden vault still asks to be unlocked). `git commit --no-verify`
 skips the hook when you do mean to commit a value.
 
+`dotr scan --fix` does the fixing for you: it puts `{{ NAME }}` in place of
+each value, turning the file into a template, and prints one line per change
+with the file and line. It only does so where that is safe:
+
+- the file is text and belongs to a package (a file outside every package, such
+  as `config.toml`, is copied as it is and a `{{ NAME }}` there would never be
+  filled in);
+- the file, compiled with the variables its package sees, renders exactly as
+  before (so not where the value sits inside a template tag, or where the file
+  does not compile with this profile's variables).
+
+Anything it can't fix is left untouched, named with the reason, and still fails
+the scan. With `--staged` it fixes a file only when it has no unstaged changes,
+and stages it again after, so a pre-commit hook running `dotr scan --staged
+--fix` lets the commit through once every value is replaced.
+
 Two limits to know: only a secret's exact text is recognised (not, say, its
 base64 encoding), and keychain or Bitwarden answers are only at hand when
 `update` loads them, which it does when any package it updates has a

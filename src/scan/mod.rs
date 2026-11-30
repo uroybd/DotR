@@ -1,13 +1,21 @@
 //! `dotr scan`: looking for secret values in what the repository holds, or in what is staged for commit, so a
 //! pre-commit hook can stop one before it reaches git history. A secret is what `update` keeps out of the
-//! repository (`Context::secrets`); only its name is ever reported, never its value.
+//! repository (`Context::secrets`); only its name is ever reported, never its value. With `--fix`, a value in a
+//! file `dotr` compiles as a template is put back as `{{ NAME }}` when that renders the file the same.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::Command,
 };
 
-use crate::{context::USERVARIABLES_FILE, package::find_secrets};
+use toml::Table;
+
+use crate::{
+    context::USERVARIABLES_FILE,
+    package::find_secrets,
+    utils::{as_text, compile_string},
+};
 
 #[cfg(test)]
 mod tests;
@@ -36,11 +44,27 @@ pub struct Finding {
 impl Finding {
     /// `path:line: holds the value of the secret `NAME``, never the value.
     pub fn describe(&self) -> String {
-        let place = self.line.map_or_else(
+        format!(
+            "{}: holds the value of the secret `{}`",
+            self.place(),
+            self.name
+        )
+    }
+
+    /// `path:line: put {{ NAME }} in place of the secret's value`, once `--fix` did.
+    pub fn describe_fix(&self) -> String {
+        format!(
+            "{}: put {{{{ {} }}}} in place of the secret's value",
+            self.place(),
+            self.name
+        )
+    }
+
+    fn place(&self) -> String {
+        self.line.map_or_else(
             || self.path.display().to_string(),
             |line| format!("{}:{line}", self.path.display()),
-        );
-        format!("{place}: holds the value of the secret `{}`", self.name)
+        )
     }
 }
 
@@ -59,7 +83,7 @@ pub fn scan(
     let mut findings = vec![];
     for path in &files {
         let bytes = match source {
-            Source::Staged => git(working_dir, &["show", &format!(":./{}", path.display())])?,
+            Source::Staged => staged(working_dir, path)?,
             Source::Repository => std::fs::read(working_dir.join(path))?,
         };
         findings.extend(
@@ -73,6 +97,107 @@ pub fn scan(
         );
     }
     Ok((findings, files.len()))
+}
+
+/// What `--fix` did with one file holding a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fix {
+    /// Every secret's value in it is now `{{ NAME }}` (and, for `--staged`, the file is staged again).
+    Fixed(PathBuf),
+    /// Left as it was, and why.
+    Left(PathBuf, &'static str),
+}
+
+/// Puts `{{ NAME }}` in place of each secret's value in the files `findings` name, wherever that is safe: the file
+/// is text, belongs to a package (`variables` gives the variables its templates see, `None` outside every package,
+/// whose files are copied as they are and never compiled), and renders exactly as before with those variables. With
+/// [`Source::Staged`] a file is fixed only when its working copy is what is staged, and is staged again after, so
+/// nothing unstaged slips into the commit. A file not fixed is left untouched, with the reason.
+pub fn fix(
+    working_dir: &Path,
+    source: Source,
+    findings: &[Finding],
+    secrets: &[(String, String)],
+    variables: impl Fn(&Path) -> Option<Table>,
+) -> anyhow::Result<Vec<Fix>> {
+    let files: BTreeSet<&Path> = findings.iter().map(|f| f.path.as_path()).collect();
+    let mut fixes = vec![];
+    for path in files {
+        let names: BTreeSet<&str> = findings
+            .iter()
+            .filter(|f| f.path == path)
+            .map(|f| f.name.as_str())
+            .collect();
+        let found: Vec<&(String, String)> = secrets
+            .iter()
+            .filter(|(name, _)| names.contains(name.as_str()))
+            .collect();
+        fixes.push(
+            match fix_file(working_dir, source, path, &found, secrets, &variables)? {
+                None => Fix::Fixed(path.to_path_buf()),
+                Some(reason) => Fix::Left(path.to_path_buf(), reason),
+            },
+        );
+    }
+    Ok(fixes)
+}
+
+/// Fixes one file (see [`fix`]): `None` when it did, or why it did not.
+fn fix_file(
+    working_dir: &Path,
+    source: Source,
+    path: &Path,
+    found: &[&(String, String)],
+    secrets: &[(String, String)],
+    variables: impl Fn(&Path) -> Option<Table>,
+) -> anyhow::Result<Option<&'static str>> {
+    let full = working_dir.join(path);
+    if !full.is_file() {
+        return Ok(Some("is staged but no longer in the working tree"));
+    }
+    let bytes = std::fs::read(&full)?;
+    if source == Source::Staged && staged(working_dir, path)? != bytes {
+        return Ok(Some(
+            "has changes that are not staged; fix it in the file and stage it again",
+        ));
+    }
+    let Some(text) = as_text(&bytes) else {
+        return Ok(Some("is binary"));
+    };
+    let Some(vars) = variables(path) else {
+        return Ok(Some(
+            "is in no package, so dotr copies it as it is and would not fill in a {{ NAME }}",
+        ));
+    };
+    let Ok(rendered) = compile_string(text, &vars) else {
+        return Ok(Some(
+            "does not compile as a template with this profile's variables",
+        ));
+    };
+    // Longest value first, so a value holding another is replaced whole.
+    let mut found = found.to_vec();
+    found.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+    let mut fixed = text.to_string();
+    for (name, value) in found {
+        fixed = fixed.replace(value.as_str(), &format!("{{{{ {name} }}}}"));
+    }
+    let renders_same = compile_string(&fixed, &vars).is_ok_and(|r| r == rendered);
+    if !renders_same || !find_secrets(fixed.as_bytes(), secrets).is_empty() {
+        return Ok(Some(
+            "would not render the same with {{ NAME }} in the value's place (is it inside a template tag?)",
+        ));
+    }
+    std::fs::write(&full, fixed)?;
+    if source == Source::Staged {
+        let path = path.to_string_lossy();
+        git(working_dir, &["add", "--", &path])?;
+    }
+    Ok(None)
+}
+
+/// The staged content of `path`, relative to `working_dir`.
+fn staged(working_dir: &Path, path: &Path) -> anyhow::Result<Vec<u8>> {
+    git(working_dir, &["show", &format!(":./{}", path.display())])
 }
 
 /// Runs git in `working_dir` and returns what it printed, or its error.

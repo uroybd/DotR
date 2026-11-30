@@ -1,6 +1,12 @@
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-use super::{Finding, Source, scan};
+use toml::Table;
+
+use super::{Finding, Fix, Source, fix, scan};
 
 fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dotr-scan-{}", crate::utils::unique_suffix()));
@@ -153,5 +159,163 @@ fn staged_handles_names_with_spaces_and_non_ascii() {
 
     assert_eq!(files, 1);
     assert_eq!(findings, vec![found("my file ü.conf", Some(1), "TOKEN")]);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The variables every file sees in these tests: the secrets' values and a `COLOR`.
+fn variables() -> Table {
+    let mut vars: Table = secrets()
+        .into_iter()
+        .map(|(name, value)| (name, toml::Value::String(value)))
+        .collect();
+    vars.insert("COLOR".into(), toml::Value::String("red".into()));
+    vars
+}
+
+fn scan_and_fix(dir: &Path, source: Source) -> Vec<Fix> {
+    let (findings, _) = scan(dir, source, &secrets()).unwrap();
+    fix(dir, source, &findings, &secrets(), |_| Some(variables())).unwrap()
+}
+
+#[test]
+fn fix_templates_text_and_leaves_what_it_cannot() {
+    let dir = temp_dir();
+    fs::write(
+        dir.join("a.conf"),
+        "color = {{ COLOR }}\ntoken = tok-123456\npass = hunter22 tok-123456\n",
+    )
+    .unwrap();
+    fs::write(dir.join("blob.bin"), b"\x00\xfftok-123456").unwrap();
+    fs::write(
+        dir.join("tag.conf"),
+        "{% if TOKEN == \"tok-123456\" %}x{% endif %}\n",
+    )
+    .unwrap();
+
+    let fixes = scan_and_fix(&dir, Source::Repository);
+
+    assert_eq!(
+        fixes,
+        vec![
+            Fix::Fixed("a.conf".into()),
+            Fix::Left("blob.bin".into(), "is binary"),
+            Fix::Left(
+                "tag.conf".into(),
+                "would not render the same with {{ NAME }} in the value's place (is it inside a template tag?)"
+            ),
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("a.conf")).unwrap(),
+        "color = {{ COLOR }}\ntoken = {{ TOKEN }}\npass = {{ PASS }} {{ TOKEN }}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("tag.conf")).unwrap(),
+        "{% if TOKEN == \"tok-123456\" %}x{% endif %}\n",
+        "left as it was"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn fix_replaces_a_value_holding_another_whole() {
+    let dir = temp_dir();
+    let secrets = vec![
+        ("SHORT".to_string(), "abcd".to_string()),
+        ("LONG".to_string(), "abcdefgh".to_string()),
+    ];
+    fs::write(dir.join("a.conf"), "x = abcdefgh\ny = abcd\n").unwrap();
+    let vars: Table = secrets
+        .iter()
+        .map(|(n, v)| (n.clone(), toml::Value::String(v.clone())))
+        .collect();
+
+    let (findings, _) = scan(&dir, Source::Repository, &secrets).unwrap();
+    let fixes = fix(&dir, Source::Repository, &findings, &secrets, |_| {
+        Some(vars.clone())
+    })
+    .unwrap();
+
+    assert_eq!(fixes, vec![Fix::Fixed("a.conf".into())]);
+    assert_eq!(
+        fs::read_to_string(dir.join("a.conf")).unwrap(),
+        "x = {{ LONG }}\ny = {{ SHORT }}\n"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn fix_leaves_a_file_in_no_package() {
+    let dir = temp_dir();
+    fs::write(dir.join("a.conf"), "tok-123456\n").unwrap();
+
+    let (findings, _) = scan(&dir, Source::Repository, &secrets()).unwrap();
+    let fixes = fix(&dir, Source::Repository, &findings, &secrets(), |_| None).unwrap();
+
+    assert!(matches!(&fixes[..], [Fix::Left(_, reason)] if reason.contains("no package")));
+    assert_eq!(
+        fs::read_to_string(dir.join("a.conf")).unwrap(),
+        "tok-123456\n"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn fix_leaves_a_file_that_does_not_compile() {
+    let dir = temp_dir();
+    fs::write(dir.join("a.conf"), "{{ UNKNOWN }} tok-123456\n").unwrap();
+
+    let fixes = scan_and_fix(&dir, Source::Repository);
+
+    assert!(matches!(&fixes[..], [Fix::Left(_, reason)] if reason.contains("does not compile")));
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn fix_staged_restages_and_leaves_a_file_with_unstaged_changes() {
+    let dir = temp_dir();
+    git(&dir, &["init", "-q"]);
+    fs::write(dir.join("a.conf"), "token = tok-123456\n").unwrap();
+    fs::write(dir.join("b.conf"), "pass = hunter22\n").unwrap();
+    git(&dir, &["add", "."]);
+    fs::write(dir.join("b.conf"), "pass = hunter22\nmore\n").unwrap();
+
+    let fixes = scan_and_fix(&dir, Source::Staged);
+
+    assert_eq!(
+        fixes,
+        vec![
+            Fix::Fixed("a.conf".into()),
+            Fix::Left(
+                "b.conf".into(),
+                "has changes that are not staged; fix it in the file and stage it again"
+            ),
+        ]
+    );
+    let (findings, _) = scan(&dir, Source::Staged, &secrets()).unwrap();
+    assert_eq!(
+        findings,
+        vec![found("b.conf", Some(1), "PASS")],
+        "a.conf is fixed in the index too"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("b.conf")).unwrap(),
+        "pass = hunter22\nmore\n",
+        "nothing unstaged is touched"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn fix_staged_leaves_a_file_gone_from_the_working_tree() {
+    let dir = temp_dir();
+    git(&dir, &["init", "-q"]);
+    fs::write(dir.join("a.conf"), "tok-123456\n").unwrap();
+    git(&dir, &["add", "."]);
+    fs::remove_file(dir.join("a.conf")).unwrap();
+
+    let fixes = scan_and_fix(&dir, Source::Staged);
+
+    assert!(matches!(&fixes[..], [Fix::Left(_, reason)] if reason.contains("no longer")));
     fs::remove_dir_all(&dir).ok();
 }

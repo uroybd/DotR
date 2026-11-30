@@ -15,7 +15,7 @@ use crate::{
     profile::Profile,
     utils::{
         LogLevel, cprintln, get_opt_bool_from_value, get_opt_string_from_value,
-        get_table_from_value, is_empty_table,
+        get_table_from_value, is_empty_table, resolve_path,
     },
 };
 
@@ -564,6 +564,19 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// The variables the templates of the package holding `path` (relative to `working_dir`) see, or `None` when no
+    /// package deploys it: it is under none's source, or every one holding it ignores it.
+    pub fn variables_for(&self, ctx: &Context, working_dir: &Path, path: &Path) -> Option<Table> {
+        let full = working_dir.join(path);
+        self.packages.values().find_map(|pkg| {
+            let src = resolve_path(&pkg.src, working_dir).ok()?;
+            // `working_dir` is canonical; a source not there to canonicalize holds nothing to match anyway.
+            let src = src.canonicalize().unwrap_or(src);
+            let rel = full.strip_prefix(&src).ok()?;
+            (!pkg.should_ignore(rel)).then(|| pkg.get_context_variables(ctx))
+        })
     }
 
     pub fn get_orphan_packages(&self) -> Vec<String> {

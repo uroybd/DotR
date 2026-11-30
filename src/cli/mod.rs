@@ -147,7 +147,11 @@ pub struct PrintVarsArgs {
 keychain or Bitwarden already holds for a prompt) in the repository's files, or with --staged in what is staged for \
 commit. Each finding is printed as path:line and the variable's name, never its value, and the command exits 1 when \
 there is one: run it from a pre-commit hook to stop a secret before it reaches git history. It never asks for an \
-answer, only reads the saved ones."
+answer, only reads the saved ones.\n\n\
+With --fix, each value found in a file a package deploys is replaced by {{ NAME }}, making the file a template, \
+when the file then renders exactly as before; every change is printed with its file and line. A file it cannot fix \
+(binary, in no package, or the value inside a template tag) is left as it was and still fails the scan. With \
+--staged, a file is fixed only when it has no unstaged changes, and is staged again after."
 )]
 pub struct ScanArgs {
     /// Look in what is staged for commit (the git index) instead of every file in the repository.
@@ -156,6 +160,10 @@ pub struct ScanArgs {
     /// Look for the secrets of this profile's prompts instead of the default's.
     #[arg(short, long)]
     pub profile: Option<String>,
+    /// Put {{ NAME }} in place of each value found, wherever the file renders the same after (with --staged, the
+    /// fixed file is staged again).
+    #[arg(long, default_value_t = false)]
+    pub fix: bool,
 }
 
 #[derive(Debug, Args, Default)]
@@ -663,17 +671,49 @@ fn scan(working_dir: &Path, args: &ScanArgs) -> anyhow::Result<()> {
     } else {
         crate::scan::Source::Repository
     };
-    let (findings, files) = crate::scan::scan(working_dir, source, &secrets)?;
+    let (mut findings, files) = crate::scan::scan(working_dir, source, &secrets)?;
+    let found = findings.len();
+    if args.fix && !findings.is_empty() {
+        let fixes = crate::scan::fix(working_dir, source, &findings, &secrets, |path| {
+            conf.variables_for(&ctx, working_dir, path)
+        })?;
+        let mut fixed = vec![];
+        for fix in fixes {
+            match fix {
+                crate::scan::Fix::Fixed(path) => fixed.push(path),
+                crate::scan::Fix::Left(path, reason) => cprintln(
+                    &format!("Can't fix '{}': it {reason}.", path.display()),
+                    &LogLevel::Warning,
+                ),
+            }
+        }
+        findings.retain(|finding| {
+            let done = fixed.contains(&finding.path);
+            if done {
+                outln!("{}", finding.describe_fix());
+            }
+            !done
+        });
+    }
     for finding in &findings {
         cprintln(&finding.describe(), &LogLevel::Error);
     }
     if !findings.is_empty() {
+        let hint = if args.fix {
+            ""
+        } else {
+            " (--fix does it where it can)"
+        };
         anyhow::bail!(
             "Found {} secret value(s) in the {files} file(s) looked in. Put {{{{ NAME }}}} in each one's \
-place (making the file a template), or take the value out.",
+place (making the file a template){hint}, or take the value out.",
             findings.len()
         );
     }
-    outln!("No secrets found in {files} file(s).");
+    if found > 0 {
+        outln!("Fixed all {found} secret value(s) found in {files} file(s).");
+    } else {
+        outln!("No secrets found in {files} file(s).");
+    }
     Ok(())
 }

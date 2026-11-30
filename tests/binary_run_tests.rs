@@ -347,3 +347,57 @@ fn conflict_edit_without_an_editor_leaves_the_file_out() {
         "a = {{ COLOR }}\n"
     );
 }
+
+#[test]
+fn scan_fix_templates_what_it_can_and_fails_on_the_rest() {
+    let repo = Repo::new();
+    repo.token();
+    fs::write(
+        repo.path("repo/dotfiles/d_app/sub/a.conf"),
+        "color = {{ COLOR }}\ntoken = tok-123456\n",
+    )
+    .unwrap();
+    // Not in any package: dotr copies nothing from it, so a {{ TOKEN }} would never be filled in.
+    fs::write(repo.path("repo/notes.txt"), "tok-123456\n").unwrap();
+
+    let (ok, printed) = repo.run_with(&["scan", "--fix"], |_| {});
+
+    assert!(!ok, "notes.txt is still a finding: {printed}");
+    assert!(
+        printed.contains(
+            "dotfiles/d_app/sub/a.conf:2: put {{ TOKEN }} in place of the secret's value"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("Can't fix 'notes.txt': it is in no package"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("notes.txt:1: holds the value of the secret `TOKEN`"),
+        "{printed}"
+    );
+    assert!(
+        !printed.contains("tok-123456"),
+        "never the value: {printed}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path("repo/dotfiles/d_app/sub/a.conf")).unwrap(),
+        "color = {{ COLOR }}\ntoken = {{ TOKEN }}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path("repo/notes.txt")).unwrap(),
+        "tok-123456\n"
+    );
+
+    fs::remove_file(repo.path("repo/notes.txt")).unwrap();
+    let (ok, printed) = repo.run_with(&["scan", "--fix"], |_| {});
+    assert!(ok, "{printed}");
+    assert!(printed.contains("No secrets found"), "{printed}");
+    repo.run(&["deploy"]);
+    assert_eq!(
+        fs::read_to_string(repo.deployed("sub/a.conf")).unwrap(),
+        "color = red\ntoken = tok-123456\n",
+        "the template deploys what the file held"
+    );
+}
