@@ -203,6 +203,12 @@ pub fn execute_action(
     Ok(())
 }
 
+/// Whether there is someone to ask: stdin and stdout are both terminals.
+pub fn is_interactive() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// A suffix no other call returns, in this process or another one, for naming a temporary file or
 /// directory: the process id, the time in nanoseconds, and a count of the calls made so far.
 pub fn unique_suffix() -> String {

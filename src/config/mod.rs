@@ -49,6 +49,34 @@ pub struct Config {
     /// `prompt_backend` overrides this when that profile is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_backend: Option<crate::prompt_store::PromptBackendType>,
+    /// `dotr scan`'s settings.
+    #[serde(skip_serializing_if = "ScanConfig::is_empty")]
+    pub scan: ScanConfig,
+}
+
+/// `[scan]` in `config.toml`.
+#[derive(Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanConfig {
+    /// Where a common secret format is not a secret, so `dotr scan` doesn't fail on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<crate::scan::Ignore>,
+}
+
+impl ScanConfig {
+    fn is_empty(&self) -> bool {
+        self.ignore.is_empty()
+    }
+}
+
+/// Where a prompt for a variable is declared: whose `prompts` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptPlace {
+    /// Asked when this package is deployed.
+    Package(String),
+    /// Asked for this profile.
+    Profile(String),
+    /// Asked for every profile.
+    Config,
 }
 
 /// What `.gitignore` must list: the machine-local answers file, and the folder symlinked packages are staged in.
@@ -137,6 +165,13 @@ impl Config {
                 .as_deref()
                 .map(crate::prompt_store::PromptBackendType::parse)
                 .transpose()?;
+        let scan = match table.get("scan") {
+            Some(value) => value
+                .clone()
+                .try_into::<ScanConfig>()
+                .map_err(|e| anyhow::anyhow!("scan: {e}"))?,
+            None => ScanConfig::default(),
+        };
         Ok(Self {
             banner: get_opt_bool_from_value(table.get("banner"), "banner")?.unwrap_or(false),
             symlink: get_opt_bool_from_value(table.get("symlink"), "symlink")?.unwrap_or(false),
@@ -147,10 +182,12 @@ impl Config {
             bitwarden_note,
             prompt_backend,
             platforms,
+            scan,
         })
     }
 
-    pub fn import_package(&mut self, args: &ImportArgs, ctx: &Context) -> anyhow::Result<()> {
+    /// Imports `args.path` as a package and returns its name.
+    pub fn import_package(&mut self, args: &ImportArgs, ctx: &Context) -> anyhow::Result<String> {
         let mut profile = ctx.profile.clone();
         let profile_name = profile.name.clone();
         cprintln(&format!("Importing from {}", args.path), &LogLevel::Info);
@@ -198,7 +235,7 @@ impl Config {
             )?;
         }
         cprintln(&format!("Package '{pkg_name}' imported"), &LogLevel::Info);
-        Ok(())
+        Ok(pkg_name)
     }
 
     pub fn filter_packages(
@@ -569,14 +606,69 @@ impl Config {
     /// The variables the templates of the package holding `path` (relative to `working_dir`) see, or `None` when no
     /// package deploys it: it is under none's source, or every one holding it ignores it.
     pub fn variables_for(&self, ctx: &Context, working_dir: &Path, path: &Path) -> Option<Table> {
+        self.package_of(working_dir, path)
+            .map(|pkg| pkg.get_context_variables(ctx))
+    }
+
+    /// The package that deploys `path` (relative to the repository at `working_dir`), if one does.
+    pub fn package_of(&self, working_dir: &Path, path: &Path) -> Option<&Package> {
         let full = working_dir.join(path);
-        self.packages.values().find_map(|pkg| {
-            let src = resolve_path(&pkg.src, working_dir).ok()?;
+        self.packages.values().find(|pkg| {
+            let Ok(src) = resolve_path(&pkg.src, working_dir) else {
+                return false;
+            };
             // `working_dir` is canonical; a source not there to canonicalize holds nothing to match anyway.
             let src = src.canonicalize().unwrap_or(src);
-            let rel = full.strip_prefix(&src).ok()?;
-            (!pkg.should_ignore(rel)).then(|| pkg.get_context_variables(ctx))
+            full.strip_prefix(&src)
+                .is_ok_and(|rel| !pkg.should_ignore(rel))
         })
+    }
+
+    /// Whether `name` is a variable or a prompt anywhere in the configuration: a new one must not take it.
+    pub fn declares(&self, name: &str) -> bool {
+        self.variables.contains_key(name)
+            || self.prompts.contains_key(name)
+            || self.profiles.values().any(|p| {
+                p.variables.contains_key(name)
+                    || p.prompts.contains_key(name)
+                    || p.platform_variables.contains_key(name)
+            })
+            || self
+                .packages
+                .values()
+                .any(|p| p.variables.contains_key(name) || p.prompts.contains_key(name))
+            || self
+                .platforms
+                .values()
+                .any(|p| p.variables.contains_key(name))
+    }
+
+    /// Declares a prompt for `name` in `place`, with `message` the question it asks.
+    pub fn add_prompt(
+        &mut self,
+        place: &PromptPlace,
+        name: &str,
+        message: &str,
+    ) -> anyhow::Result<()> {
+        let prompts = match place {
+            PromptPlace::Config => &mut self.prompts,
+            PromptPlace::Package(pkg) => {
+                &mut self
+                    .packages
+                    .get_mut(pkg)
+                    .ok_or_else(|| anyhow::anyhow!("Package '{pkg}' not found"))?
+                    .prompts
+            }
+            PromptPlace::Profile(profile) => {
+                &mut self
+                    .profiles
+                    .entry(profile.clone())
+                    .or_insert_with(|| Profile::new(profile))
+                    .prompts
+            }
+        };
+        prompts.insert(name.to_string(), message.to_string());
+        Ok(())
     }
 
     pub fn get_orphan_packages(&self) -> Vec<String> {

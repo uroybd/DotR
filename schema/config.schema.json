@@ -36,6 +36,34 @@
       "$ref": "#/definitions/promptBackend",
       "description": "Repo-wide default backend for every prompt. A profile's own prompt_backend overrides this when that profile is active."
     },
+    "scan": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Settings for `dotr scan`.",
+      "properties": {
+        "ignore": {
+          "type": "array",
+          "default": [],
+          "description": "Where a common secret format is a false alarm, so `dotr scan` doesn't fail on it. `dotr scan --fix` adds to it when you choose to ignore a value.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "A glob, relative to the repository, of the files this entry covers."
+              },
+              "pattern": {
+                "type": "string",
+                "enum": ["private-key", "aws-access-key", "github-token", "gitlab-token", "slack-token", "stripe-key", "google-api-key", "anthropic-key", "openai-key", "npm-token", "generic-secret"],
+                "description": "The pattern ignored there. Every pattern when left out."
+              }
+            }
+          }
+        }
+      }
+    },
     "packages": {
       "type": "object",
       "default": {},

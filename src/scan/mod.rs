@@ -2,6 +2,9 @@
 //! pre-commit hook can stop one before it reaches git history. A secret is what `update` keeps out of the
 //! repository (`Context::secrets`); only its name is ever reported, never its value. With `--fix`, a value in a
 //! file `dotr` compiles as a template is put back as `{{ NAME }}` when that renders the file the same.
+//!
+//! It also looks for secrets `dotr` doesn't know yet, in common formats ([`patterns`]): each is a [`Suspect`] until
+//! it becomes a secret ([`adopt`]), is ignored in `[scan] ignore`, or is taken out.
 
 use std::{
     collections::BTreeSet,
@@ -17,8 +20,12 @@ use crate::{
     utils::{as_text, compile_string},
 };
 
+pub mod adopt;
+pub mod patterns;
 #[cfg(test)]
 mod tests;
+
+pub use patterns::{Ignore, Suspect};
 
 /// Which files to look in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,25 +75,67 @@ impl Finding {
     }
 }
 
-/// Looks for every secret's value in the files `source` names, under the repository at `working_dir`. Returns the
-/// findings and how many files were looked in.
+/// What a scan found, and in how many files.
+#[derive(Debug, Default)]
+pub struct Scanned {
+    /// Known secrets' values.
+    pub findings: Vec<Finding>,
+    /// What looks like a secret not known yet, but those `ignore` covers.
+    pub suspects: Vec<Suspect>,
+    pub files: usize,
+}
+
+/// Looks for every secret's value, and for what looks like a secret not known yet, in the files `source` names,
+/// under the repository at `working_dir`. A suspect `ignore` covers is left out.
 pub fn scan(
     working_dir: &Path,
     source: Source,
     secrets: &[(String, String)],
-) -> anyhow::Result<(Vec<Finding>, usize)> {
+    ignore: &[Ignore],
+) -> anyhow::Result<Scanned> {
     let files = match source {
         Source::Staged => staged_files(working_dir)?,
         Source::Repository if is_git_repository(working_dir) => git_files(working_dir)?,
         Source::Repository => walked_files(working_dir)?,
     };
-    let mut findings = vec![];
-    for path in &files {
+    scan_files(working_dir, source, &files, secrets, ignore)
+}
+
+/// [`scan`] over the files under `dir` (a file or folder, relative to `working_dir`): what a package just imported
+/// holds.
+pub fn scan_under(
+    working_dir: &Path,
+    dir: &Path,
+    secrets: &[(String, String)],
+    ignore: &[Ignore],
+) -> anyhow::Result<Scanned> {
+    let mut files = vec![];
+    for entry in walkdir::WalkDir::new(working_dir.join(dir)) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            files.push(entry.path().strip_prefix(working_dir)?.to_path_buf());
+        }
+    }
+    scan_files(working_dir, Source::Repository, &files, secrets, ignore)
+}
+
+fn scan_files(
+    working_dir: &Path,
+    source: Source,
+    files: &[PathBuf],
+    secrets: &[(String, String)],
+    ignore: &[Ignore],
+) -> anyhow::Result<Scanned> {
+    let mut scanned = Scanned {
+        files: files.len(),
+        ..Scanned::default()
+    };
+    for path in files {
         let bytes = match source {
             Source::Staged => staged(working_dir, path)?,
             Source::Repository => std::fs::read(working_dir.join(path))?,
         };
-        findings.extend(
+        scanned.findings.extend(
             find_secrets(&bytes, secrets)
                 .into_iter()
                 .map(|(name, line)| Finding {
@@ -95,8 +144,15 @@ pub fn scan(
                     name: name.to_string(),
                 }),
         );
+        if let Some(text) = as_text(&bytes) {
+            scanned.suspects.extend(
+                patterns::find(path, text, secrets)
+                    .into_iter()
+                    .filter(|s| !ignore.iter().any(|i| i.covers(s))),
+            );
+        }
     }
-    Ok((findings, files.len()))
+    Ok(scanned)
 }
 
 /// What `--fix` did with one file holding a secret.

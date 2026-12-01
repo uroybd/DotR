@@ -192,3 +192,66 @@ Two limits to know: only a secret's exact text is recognised (not, say, its
 base64 encoding), and keychain or Bitwarden answers are only at hand when
 `update` loads them, which it does when any package it updates has a
 template (a templated file or destination). `.uservariables.toml` is always read.
+
+### Secrets dotr doesn't know yet
+
+`scan` also looks for values in common secret formats that no prompt holds
+yet, and fails on them too:
+
+| Pattern id       | What it finds                                                     |
+| ---------------- | ----------------------------------------------------------------- |
+| `private-key`    | a PEM private key block (`-----BEGIN ... PRIVATE KEY-----`)       |
+| `aws-access-key` | an AWS access key ID (`AKIA...`, `ASIA...`)                       |
+| `github-token`   | a GitHub token (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`) |
+| `gitlab-token`   | a GitLab personal access token (`glpat-`)                         |
+| `slack-token`    | a Slack token (`xoxb-`, `xoxp-`, ...)                             |
+| `stripe-key`     | a live Stripe secret or restricted key (`sk_live_`, `rk_live_`)   |
+| `google-api-key` | a Google API key (`AIza...`)                                      |
+| `anthropic-key`  | an Anthropic API key (`sk-ant-`)                                  |
+| `openai-key`     | an OpenAI API key (`sk-`, `sk-proj-`)                             |
+| `npm-token`      | an npm token (`npm_`)                                             |
+| `generic-secret` | `password`, `secret`, `token`, `api_key`, `access_key` or `private_key` (in any key name) set to a value with at least two of lower case, upper case and digits |
+
+Each one is printed as `path:line`, what it looks like and its pattern id,
+never the value. The generic one leaves alone what reads as a setting: a
+`{{ variable }}`, a `$VARIABLE`, a call, a path, a URL or an `ALL_CAPS` name.
+
+On a terminal, `dotr scan --fix` asks about each value (once for a value found
+in several files), showing its line with the value as `***`:
+
+```text
+Looks like a GitHub token:
+  dotfiles/gh/hosts.yml:3: oauth_token: ***
+[m]ake it a secret / [i]gnore it in this file / [s]kip? m
+Variable name [GITHUB_TOKEN]:
+Ask for it:
+  [1] with package 'gh'
+  [2] with profile 'default'
+  [3] in every profile
+Where [1]?
+Prompt [Value of GITHUB_TOKEN]: GitHub token
+Saved `GITHUB_TOKEN` as a secret, asked for with package 'gh'.
+dotfiles/gh/hosts.yml:3: put {{ GITHUB_TOKEN }} in place of the secret's value
+```
+
+- **Make it a secret**: the value is saved in the profile's
+  [backend](#where-answers-go-backends) (`.uservariables.toml`, the keychain or
+  the Bitwarden note), the prompt is added to `config.toml` where you chose
+  (the package's, the profile's or the top-level `prompts`), and `{{ NAME }}`
+  goes in the value's place wherever that is safe, as above. Where it isn't,
+  the value is now a known secret and the scan names it.
+- **Ignore it**: adds the file and pattern to `[scan] ignore`, so it is never
+  reported there again.
+- **Skip it**: leaves it, and the scan still fails.
+
+`dotr import` does the same with the files it imports, so a secret in a
+config file you bring in can become a prompt before its first commit. Without a
+terminal it only warns; `--no-scan` skips the look.
+
+A false alarm you'd rather list by hand goes in `config.toml`:
+
+```toml
+[[scan.ignore]]
+path = "dotfiles/app/fixtures/**"   # a glob, relative to the repository
+pattern = "generic-secret"          # leave out to ignore every pattern there
+```

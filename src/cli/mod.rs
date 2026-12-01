@@ -148,10 +148,16 @@ keychain or Bitwarden already holds for a prompt) in the repository's files, or 
 commit. Each finding is printed as path:line and the variable's name, never its value, and the command exits 1 when \
 there is one: run it from a pre-commit hook to stop a secret before it reaches git history. It never asks for an \
 answer, only reads the saved ones.\n\n\
+It also fails on values in a common secret format that are not secrets yet (API tokens such as GitHub's, AWS's or \
+OpenAI's, private keys, and `password = ...` and the like), printed as path:line and what it looks like. A false \
+alarm goes in [scan] ignore in config.toml.\n\n\
 With --fix, each value found in a file a package deploys is replaced by {{ NAME }}, making the file a template, \
 when the file then renders exactly as before; every change is printed with its file and line. A file it cannot fix \
 (binary, in no package, or the value inside a template tag) is left as it was and still fails the scan. With \
---staged, a file is fixed only when it has no unstaged changes, and is staged again after."
+--staged, a file is fixed only when it has no unstaged changes, and is staged again after. On a terminal, --fix also \
+asks about each value that looks like a secret: make it a secret (its value saved in the prompt backend, a prompt \
+for it added to config.toml where you choose, and {{ NAME }} put in its place), ignore it in that file from now \
+on, or skip it."
 )]
 pub struct ScanArgs {
     /// Look in what is staged for commit (the git index) instead of every file in the repository.
@@ -199,7 +205,12 @@ pub struct DumpUserVarsArgs {
     about = "Import dotfile and update configuration.",
     long_about = "Copies a file or directory into the repository and registers it as a \
 package in config.toml, with a source and destination. Use --symlink to also deploy it \
-immediately as a symlink instead of a copy."
+immediately as a symlink instead of a copy.\n\n\
+Then it looks in the imported files for secrets, as `dotr scan` does: known secrets' values, and \
+values in a common secret format (API tokens, private keys, `password = ...`). On a terminal it \
+asks about each value found: make it a secret (its value saved in the prompt backend, a prompt for \
+it added to config.toml where you choose, and {{ NAME }} put in its place), ignore it, or skip it. \
+Elsewhere it only warns. --no-scan skips this."
 )]
 #[derive(Default)]
 pub struct ImportArgs {
@@ -218,6 +229,10 @@ pub struct ImportArgs {
     /// Add the package to this profile's dependencies instead of default.
     #[arg(short, long)]
     pub profile: Option<String>,
+
+    /// Don't look in the imported files for secrets.
+    #[arg(long, default_value_t = false)]
+    pub no_scan: bool,
 }
 
 #[derive(Debug, Args, Default)]
@@ -479,8 +494,12 @@ pub fn run_cli(args: Cli) -> Result<(), anyhow::Error> {
             outln!("Configuration initialized successfully.");
         }
         Some(Command::Import(args)) => {
-            let (mut conf, ctx) = init_config(&working_dir, args.profile.as_deref(), true, true)?;
-            conf.import_package(&args, &ctx)?;
+            let (mut conf, mut ctx) =
+                init_config(&working_dir, args.profile.as_deref(), true, true)?;
+            let package = conf.import_package(&args, &ctx)?;
+            if !args.no_scan {
+                scan_import(&working_dir, &mut conf, &mut ctx, &package)?;
+            }
         }
         Some(Command::Deploy(args)) => {
             let (conf, mut ctx) = init_config(&working_dir, args.profile.as_deref(), false, true)?;
@@ -533,7 +552,10 @@ pub fn run_cli(args: Cli) -> Result<(), anyhow::Error> {
                     conf.list_packages(&ctx, &args)?;
                 }
                 Some(PackagesCommand::Import(import_args)) => {
-                    conf.import_package(&import_args, &ctx)?;
+                    let package = conf.import_package(&import_args, &ctx)?;
+                    if !import_args.no_scan {
+                        scan_import(&working_dir, &mut conf, &mut ctx, &package)?;
+                    }
                 }
                 Some(PackagesCommand::Deploy(deploy_args)) => {
                     ctx.get_prompted_variables(&conf, deploy_args.packages.as_deref())?;
@@ -657,21 +679,19 @@ it: it is not in .gitignore, or was committed already. Run `dotr init` to add it
     Ok((conf, ctx))
 }
 
-/// `dotr scan`: prints every secret value found, and fails when there is one (so a pre-commit hook stops the commit).
+/// `dotr scan`: prints every secret value found, and what looks like a secret, and fails when there is one (so a
+/// pre-commit hook stops the commit).
 fn scan(working_dir: &Path, args: &ScanArgs) -> anyhow::Result<()> {
-    let (conf, mut ctx) = init_config(working_dir, args.profile.as_deref(), false, false)?;
+    let (mut conf, mut ctx) = init_config(working_dir, args.profile.as_deref(), false, false)?;
     ctx.load_stored_answers(&conf)?;
     let secrets = ctx.secrets();
-    if secrets.is_empty() {
-        outln!("No secrets to look for.");
-        return Ok(());
-    }
     let source = if args.staged {
         crate::scan::Source::Staged
     } else {
         crate::scan::Source::Repository
     };
-    let (mut findings, files) = crate::scan::scan(working_dir, source, &secrets)?;
+    let scanned = crate::scan::scan(working_dir, source, &secrets, &conf.scan.ignore)?;
+    let (mut findings, mut suspects, files) = (scanned.findings, scanned.suspects, scanned.files);
     let found = findings.len();
     if args.fix && !findings.is_empty() {
         let fixes = crate::scan::fix(working_dir, source, &findings, &secrets, |path| {
@@ -695,25 +715,97 @@ fn scan(working_dir: &Path, args: &ScanArgs) -> anyhow::Result<()> {
             !done
         });
     }
+    let suspected = suspects.len();
+    if args.fix && !suspects.is_empty() {
+        if crate::utils::is_interactive() {
+            let adopted = crate::scan::adopt::adopt(
+                working_dir,
+                source,
+                &mut conf,
+                &mut ctx,
+                suspects,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+            )?;
+            suspects = adopted.left;
+            findings.extend(adopted.unfixed);
+        } else {
+            cprintln(
+                "What looks like a secret can only be made one on a terminal: run `dotr scan --fix` in one.",
+                &LogLevel::Warning,
+            );
+        }
+    }
     for finding in &findings {
         cprintln(&finding.describe(), &LogLevel::Error);
     }
-    if !findings.is_empty() {
+    for suspect in &suspects {
+        cprintln(&suspect.describe(), &LogLevel::Error);
+    }
+    if !findings.is_empty() || !suspects.is_empty() {
         let hint = if args.fix {
             ""
         } else {
             " (--fix does it where it can)"
         };
         anyhow::bail!(
-            "Found {} secret value(s) in the {files} file(s) looked in. Put {{{{ NAME }}}} in each one's \
-place (making the file a template){hint}, or take the value out.",
-            findings.len()
+            "Found {} secret value(s) and {} value(s) that look like secrets in the {files} file(s) looked in. Put \
+{{{{ NAME }}}} in each one's place (making the file a template){hint}, list a false alarm in [scan] ignore in \
+config.toml, or take the value out.",
+            findings.len(),
+            suspects.len()
         );
     }
-    if found > 0 {
-        outln!("Fixed all {found} secret value(s) found in {files} file(s).");
+    if found + suspected > 0 {
+        outln!(
+            "Dealt with all {} secret value(s) found in {files} file(s).",
+            found + suspected
+        );
     } else {
         outln!("No secrets found in {files} file(s).");
+    }
+    Ok(())
+}
+
+/// After `dotr import`: looks in the package just imported for secrets, known or in a common format, and on a
+/// terminal offers to make each one a secret. Never fails the import: what is left is a warning.
+fn scan_import(
+    working_dir: &Path,
+    conf: &mut Config,
+    ctx: &mut Context,
+    package: &str,
+) -> anyhow::Result<()> {
+    let Some(src) = conf.packages.get(package).map(|p| p.src.clone()) else {
+        return Ok(());
+    };
+    let secrets = ctx.secrets();
+    let scanned =
+        crate::scan::scan_under(working_dir, Path::new(&src), &secrets, &conf.scan.ignore)?;
+    let (mut findings, mut suspects) = (scanned.findings, scanned.suspects);
+    if !suspects.is_empty() && crate::utils::is_interactive() {
+        let adopted = crate::scan::adopt::adopt(
+            working_dir,
+            crate::scan::Source::Repository,
+            conf,
+            ctx,
+            suspects,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout(),
+        )?;
+        suspects = adopted.left;
+        findings.extend(adopted.unfixed);
+    }
+    for finding in &findings {
+        cprintln(&finding.describe(), &LogLevel::Warning);
+    }
+    for suspect in &suspects {
+        cprintln(&suspect.describe(), &LogLevel::Warning);
+    }
+    if !findings.is_empty() || !suspects.is_empty() {
+        cprintln(
+            "The imported files hold what looks like secrets: run `dotr scan --fix` before committing them.",
+            &LogLevel::Warning,
+        );
     }
     Ok(())
 }

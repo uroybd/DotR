@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    io::{self, IsTerminal},
+    io,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -321,8 +321,7 @@ impl Package {
         let deployed = std::fs::read(deployed_path)?;
         let vars = self.get_context_variables(ctx);
         let secrets = ctx.secret_names();
-        let interactive =
-            args.conflict.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
+        let interactive = args.conflict.is_none() && utils::is_interactive();
         let fixed = args.conflict.unwrap_or(Resolution::Skip);
         let mut resolve = |conflict: &merge::Conflict| {
             if interactive {
@@ -414,7 +413,7 @@ template syntax, such as `{{{{`, as text. Edit the template by hand"
                                 &format!("Your edit of '{t}' can't be used: {problem}"),
                                 &LogLevel::Warning,
                             );
-                            let reopen = (io::stdin().is_terminal() && io::stdout().is_terminal())
+                            let reopen = utils::is_interactive()
                                 && merge::ask_reopen(&mut io::stdin().lock(), &mut io::stdout())?;
                             if !reopen {
                                 return not_backed_up("the edit was not finished");

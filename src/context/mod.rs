@@ -142,6 +142,27 @@ impl Context {
         Ok(())
     }
 
+    /// Saves `value` as the answer to the prompt `name` in the configured backend (file, keychain or Bitwarden) and
+    /// makes it a secret of this run: what turning a value found in a file into a variable stores. The file backend
+    /// keeps `.uservariables.toml` out of git first.
+    pub fn store_secret(&mut self, conf: &Config, name: &str, value: &str) -> anyhow::Result<()> {
+        let backend_type = self
+            .profile
+            .prompt_backend
+            .or(conf.prompt_backend)
+            .unwrap_or_default();
+        if backend_type == prompt_store::PromptBackendType::File {
+            Config::ensure_gitignore(&self.working_dir)?;
+        }
+        let mut backend = Self::get_backend(&self.profile, conf, &self.variables);
+        let mut records = backend.get(&self.working_dir, &[name.to_string()])?;
+        let value = toml::Value::String(value.to_string());
+        records.insert(name.to_string(), value.clone());
+        backend.save(&self.working_dir, &records)?;
+        self.user_variables.insert(name.to_string(), value);
+        Ok(())
+    }
+
     fn get_prompted_variables_with_io<R: io::BufRead, W: io::Write>(
         &mut self,
         conf: &Config,

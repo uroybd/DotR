@@ -55,6 +55,7 @@ fn test_packages_import_subcommand() {
             symlink: false,
             name: None,
             profile: None,
+            no_scan: false,
         })),
     }))))
     .expect("Packages import failed");
@@ -274,6 +275,7 @@ fn test_packages_import_with_profile() {
             symlink: false,
             name: None,
             profile: Some("test_profile".to_string()),
+            no_scan: false,
         })),
     }))))
     .expect("Packages import with profile failed");

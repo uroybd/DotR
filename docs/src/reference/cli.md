@@ -29,6 +29,11 @@ Copy a file or directory into the repository and register it as a package.
 | `-s, --symlink`          | Deploy as a symlink instead of a copy, and deploy immediately. See [Symlinks](../concepts/symlinks.md). |
 | `-n, --name <NAME>`      | Override the auto-derived package name.                                        |
 | `-p, --profile <NAME>`   | Add the package to this profile's `dependencies` instead of `default`.         |
+| `--no-scan`              | Don't look in the imported files for secrets.                                  |
+
+After importing, it looks in the imported files for secrets as `dotr scan`
+does, and on a terminal offers to make each value found a secret. See
+[Secrets dotr doesn't know yet](../concepts/prompts.md#secrets-dotr-doesnt-know-yet).
 
 ## `dotr deploy`
 
@@ -102,15 +107,19 @@ Look for the value of every secret (everything in `.uservariables.toml`, and
 every answer the keychain or Bitwarden already holds) in the repository's
 files, or with `--staged` in what is staged for commit. Prints each finding as
 `path:line` and the variable's name, never the value, and exits 1 when there is
-one. It never asks for an answer, only reads the saved ones. With `--fix` it
-puts `{{ NAME }}` in place of each value it safely can and prints every change.
+one. It never asks for an answer, only reads the saved ones. It also fails on
+values in a common secret format (API tokens, private keys, `password = ...`)
+that aren't secrets yet, unless `[scan] ignore` lists them. With `--fix` it
+puts `{{ NAME }}` in place of each value it safely can and prints every change,
+and on a terminal asks about each value that looks like a secret: make it one,
+ignore it, or skip it.
 See [Checking before a commit](../concepts/prompts.md#checking-before-a-commit).
 
 | Flag                   | Description                                                                 |
 | ---------------------- | --------------------------------------------------------------------------- |
 | `--staged`             | Look in the git index (what the next commit holds) instead of every file.  |
 | `-p, --profile <NAME>` | Look for the secrets of this profile's prompts.                             |
-| `--fix`                | Put `{{ NAME }}` in each value's place where the file renders the same.    |
+| `--fix`                | Put `{{ NAME }}` in each value's place where the file renders the same; on a terminal, ask about each value that looks like a secret. |
 
 ## `dotr dump-user-vars`
 
@@ -142,7 +151,7 @@ as its top-level equivalent, plus `list`:
 
 ```
 dotr packages list [-v|--verbose] [--plain]
-dotr packages import <IMPORT_PATH> [-s|--symlink] [-n|--name <NAME>] [-p|--profile <NAME>]
+dotr packages import <IMPORT_PATH> [-s|--symlink] [-n|--name <NAME>] [-p|--profile <NAME>] [--no-scan]
 dotr packages deploy [same flags as `dotr deploy`]
 dotr packages update [same flags as `dotr update`]
 dotr packages diff   [same flags as `dotr diff`]

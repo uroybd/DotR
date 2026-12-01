@@ -166,6 +166,21 @@ simply yields nothing.
 | `pre_actions`  | list of strings | `[]`    | Shell commands run once before a `dotr deploy` for any profile on this platform — outermost, wrapping the profile's own actions — [Actions](../concepts/actions.md#profile-and-platform-actions). |
 | `post_actions` | list of strings | `[]`    | Shell commands run once after such a deploy — [Actions](../concepts/actions.md#profile-and-platform-actions). |
 
+## `[scan]`
+
+```toml
+[[scan.ignore]]
+path = "dotfiles/app/fixtures/**"
+pattern = "generic-secret"
+```
+
+Settings for `dotr scan`. `dotr scan --fix` adds to `ignore` when you choose
+to ignore a value.
+
+| Field    | Type           | Default | Purpose                                                                 |
+| -------- | -------------- | ------- | ---------------------------------------------------------------------- |
+| `ignore` | list of tables | `[]`    | Where a common secret format is a false alarm: `path`, a glob relative to the repository, and optionally `pattern`, a pattern id (every pattern when left out) — [Secrets dotr doesn't know yet](../concepts/prompts.md#secrets-dotr-doesnt-know-yet). |
+
 ## Other files DotR creates
 
 | File                     | Tracked in git? | Purpose                                                                 |

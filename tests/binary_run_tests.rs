@@ -238,13 +238,78 @@ fn scan_fails_on_a_secret_naming_it_never_showing_it() {
 }
 
 #[test]
-fn scan_with_no_secrets_has_nothing_to_look_for() {
+fn scan_with_no_secrets_finds_none() {
     let repo = Repo::new();
 
     let (ok, printed) = repo.run_with(&["scan"], |_| {});
 
     assert!(ok, "{printed}");
-    assert!(printed.contains("No secrets to look for"), "{printed}");
+    assert!(printed.contains("No secrets found"), "{printed}");
+}
+
+/// A GitHub token, put together here so the source never holds one.
+fn github_token() -> String {
+    format!("ghp_{}", "aB3".repeat(12))
+}
+
+#[test]
+fn scan_fails_on_a_token_no_secret_holds_yet_until_it_is_ignored() {
+    let repo = Repo::new();
+    let token = github_token();
+    fs::write(
+        repo.path("repo/dotfiles/d_app/sub/a.conf"),
+        format!("a = 1\ngh = {token}\n"),
+    )
+    .unwrap();
+
+    let (ok, printed) = repo.run_with(&["scan"], |_| {});
+    assert!(!ok, "{printed}");
+    assert!(
+        printed.contains("dotfiles/d_app/sub/a.conf:2: looks like a GitHub token (github-token)"),
+        "{printed}"
+    );
+    assert!(!printed.contains(&token), "never the value: {printed}");
+
+    let (ok, printed) = repo.run_with(&["scan", "--fix"], |_| {});
+    assert!(!ok, "with nobody to ask, it is left: {printed}");
+    assert!(
+        printed.contains("only be made one on a terminal"),
+        "{printed}"
+    );
+
+    let config = fs::read_to_string(repo.path("repo/config.toml")).unwrap();
+    fs::write(
+        repo.path("repo/config.toml"),
+        format!(
+            "{config}\n[[scan.ignore]]\npath = \"dotfiles/d_app/**\"\npattern = \"github-token\"\n"
+        ),
+    )
+    .unwrap();
+    let (ok, printed) = repo.run_with(&["scan"], |_| {});
+    assert!(ok, "{printed}");
+}
+
+#[test]
+fn import_warns_about_secrets_in_what_it_imported() {
+    let repo = Repo::new();
+    let token = github_token();
+    fs::create_dir_all(repo.path("home/.tool")).unwrap();
+    fs::write(repo.path("home/.tool/rc"), format!("token = {token}\n")).unwrap();
+    let tool = repo.path("home/.tool");
+
+    let (ok, printed) = repo.run_with(&["import", &tool.to_string_lossy()], |_| {});
+
+    assert!(ok, "a secret never fails the import: {printed}");
+    assert!(printed.contains("looks like a GitHub token"), "{printed}");
+    assert!(printed.contains("run `dotr scan --fix`"), "{printed}");
+    assert!(!printed.contains(&token), "never the value: {printed}");
+
+    fs::create_dir_all(repo.path("home/.other")).unwrap();
+    fs::write(repo.path("home/.other/rc"), format!("token = {token}\n")).unwrap();
+    let other = repo.path("home/.other");
+    let (ok, printed) = repo.run_with(&["import", "--no-scan", &other.to_string_lossy()], |_| {});
+    assert!(ok, "{printed}");
+    assert!(!printed.contains("looks like"), "{printed}");
 }
 
 #[test]
